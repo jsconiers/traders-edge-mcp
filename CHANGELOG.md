@@ -5,6 +5,19 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Added — `spy_xsp_zero_dte`: SPY's and XSP's own 0DTE maps
+
+- **`spy_xsp_zero_dte(symbol="SPY"|"XSP", expiration=None)`** maps a symbol's OWN 0DTE book from its
+  Robinhood chain with the same math as `zero_dte_exposure` (GEX, flip, call/put walls, max pain,
+  ATM-straddle expected move) and adds `spxMap`: the SPX/SPXW 0DTE levels in the symbol's price terms.
+  XSP is SPX/10 by definition. SPY's ratio is measured: E*TRADE's SPX and SPY prints when both carry the
+  same quote status (`printCheck`), else both parity spots from the same snapshot.
+- Defaults to today's expiry and falls back to the nearest one with a note. Flags a thin book (under
+  20,000 contracts open in the +/-10% strike window), which XSP usually is: lean on `spxMap` there.
+- Degrades in pieces: a failed own-book read still returns `spxMap`, and a failed SPX map still returns
+  the own book. Read-only; no order path.
+- `test_spy_xsp.py` (29 offline checks, stubbed broker) joins `run_offline_tests.sh`.
+
 ### Fixed — B16: the discipline gate was measuring gross dollars against a net target
 
 - **`should_i_trade`** ran on the fee-less FIFO round-trip sum while `daily_target` and

@@ -13,7 +13,7 @@ implied vol, with proper Eastern-time time-to-expiry so 0DTE gamma stays realist
 > **Data is ~15 minutes delayed** (CBOE delayed quotes). That is fine for *positioning and regime*.
 > Overlay a live broker quote (e.g. Robinhood/E\*TRADE/Alpaca MCP) for execution pricing.
 
-## Tools (70)
+## Tools (71)
 
 ### Chain & Greeks
 | Tool | What it does |
@@ -28,6 +28,7 @@ implied vol, with proper Eastern-time time-to-expiry so 0DTE gamma stays realist
 | `gamma_exposure` | Total dealer **GEX** ($ per 1% move) + the **zero-gamma flip** level and long/short-gamma regime. |
 | `gamma_walls` | **Call wall / put wall** (largest gamma strikes), net-gamma strikes, and **max-pain** for an expiration. |
 | `zero_dte_exposure` | One-shot **0DTE dashboard**: GEX, flip, walls, max-pain pin, expected move (ATM straddle), gamma concentration. |
+| `spy_xsp_zero_dte` | **SPY or XSP** 0DTE dashboard from the symbol's own Robinhood chain (GEX, flip, walls, max pain, expected move), plus `spxMap`: the SPX levels in its price terms. |
 | `dealer_exposure` | Dealer **DEX** (dollar delta), **vanna** (per 1% vol), and **charm** (per day) exposure. |
 
 ### Vol complex

@@ -7318,5 +7318,289 @@ async def market_internals(yield_spread: Optional[float] = None) -> dict:
     return res
 
 
+# ---- SPY / XSP 0DTE map (2026-12-05) --------------------------------------------
+# Every map above reads the SPX/SPXW book. spy_xsp_zero_dte maps SPY's and XSP's (Mini-SPX) OWN 0DTE books
+# from their Robinhood chains with the same math as zero_dte_exposure, and converts the SPX levels into the
+# symbol's price terms. XSP is SPX/10 by definition. SPY is only about SPX/10 (SPY's dividends move the
+# ratio), so the ratio is measured: E*TRADE's SPX and SPY prints when both carry the same quote status,
+# else both parity spots from the same snapshot. Both products carry the $100 multiplier. The SPX book is
+# far larger than either and sets the regime; XSP's own book is thin.
+_MINI_SYMBOLS = {
+    "SPY": "SPY ETF options: American style, settle into shares, $0.01 steps",
+    "XSP": "Mini-SPX index options: 1/10 of SPX, European, cash-settled, $0.01 steps",
+}
+_MINI_STRIKE_WINDOW = 0.10     # map strikes within +/-10% of SPY's last trade
+_MINI_THIN_OI = 20000          # under this much open interest in the window, the book is thin
+_mini_chain_ids: dict = {}     # symbol -> (chain_id, monotonic ts)
+
+
+def _mini_chain_id_sync(sym: str) -> Optional[str]:
+    """Robinhood's options chain_id for SPY or XSP, resolved by chain_symbol like _rh_chain_id_sync and
+    cached about an hour."""
+    from robin_stocks.robinhood.helper import request_get
+    hit = _mini_chain_ids.get(sym)
+    if hit and (time.monotonic() - hit[1]) < 3600:
+        return hit[0]
+    probe = request_get("https://api.robinhood.com/options/instruments/", "results",
+                        {"chain_symbol": sym, "state": "active"}) or []
+    cid = next((p.get("chain_id") for p in probe
+                if (p.get("chain_symbol") or "").upper() == sym and p.get("chain_id")), None)
+    if cid:
+        _mini_chain_ids[sym] = (cid, time.monotonic())
+    return cid
+
+
+def _mini_expiries_sync(sym: str) -> list:
+    """Sorted expiration dates Robinhood lists for SPY or XSP options."""
+    from robin_stocks.robinhood.helper import request_get
+    _rh_login_sync()
+    cid = _mini_chain_id_sync(sym)
+    if not cid:
+        raise EdgeError(f"RH {sym} options chain unresolved")
+    detail = request_get(f"https://api.robinhood.com/options/chains/{cid}/", "regular") or {}
+    return sorted(detail.get("expiration_dates", []) or [])
+
+
+def _mini_normalize(sym: str, expiry: str, byid: dict, md_all: list) -> list:
+    """Robinhood instruments (by id) plus option marketdata rows -> the chain rows the GEX math reads."""
+    options = []
+    for m in md_all:
+        oid = (m.get("instrument") or "").rstrip("/").split("/")[-1]
+        c = byid.get(oid)
+        if not c:
+            continue
+        cp = "C" if c.get("type") == "call" else "P"
+        K = _rh_sf(c.get("strike_price"))
+        bid, ask = _rh_sf(m.get("bid_price")), _rh_sf(m.get("ask_price"))
+        mark = _rh_sf(m.get("mark_price") or m.get("adjusted_mark_price"))
+        mid = (bid + ask) / 2.0 if (bid > 0 and ask > 0) else mark
+        options.append({
+            "symbol": _occ_symbol(sym, expiry, cp, K), "rhId": c.get("id"), "root": sym,
+            "expiry": expiry, "cp": cp, "strike": K, "bid": bid, "ask": ask, "mid": mid,
+            "iv": _rh_sf(m.get("implied_volatility")), "oi": _rh_sf(m.get("open_interest")),
+            "volume": _rh_sf(m.get("volume")), "last": _rh_sf(m.get("last_trade_price")),
+            "delta": _rh_sf(m.get("delta")), "gamma": _rh_sf(m.get("gamma")),
+        })
+    return options
+
+
+def _parity_spot(options: list) -> float:
+    """Put-call-parity spot: the median of K + C - P over the 11 strikes where the call and put marks
+    sit closest, the method _rh_chain_sync uses for SPXW."""
+    cmid = {o["strike"]: o["mid"] for o in options if o["cp"] == "C"}
+    pmid = {o["strike"]: o["mid"] for o in options if o["cp"] == "P"}
+    par = []
+    for K in sorted(set(cmid) & set(pmid)):
+        c, p = cmid[K], pmid[K]
+        if c > 0 and p > 0:
+            par.append((abs(c - p), K + (c - p)))
+    par.sort()
+    sp = sorted(s for _, s in par[:11])
+    return sp[len(sp) // 2] if sp else 0.0
+
+
+def _mini_chain_sync(sym: str, expiry: str) -> dict:
+    """The SPY or XSP chain for ONE expiry from Robinhood, as {spot, options, asof, source, freshness}.
+    Raises EdgeError when Robinhood has nothing for that date or the book is too thin to map."""
+    from robin_stocks.robinhood.helper import request_get
+    _rh_login_sync()
+    cid = _mini_chain_id_sync(sym)
+    if not cid:
+        raise EdgeError(f"RH {sym} options chain unresolved")
+    insts = []
+    for ot in ("call", "put"):
+        insts += request_get("https://api.robinhood.com/options/instruments/", "pagination",
+                             {"chain_id": cid, "expiration_dates": expiry,
+                              "state": "active", "type": ot}) or []
+    if not insts:
+        raise EdgeError(f"RH returned no {sym} instruments for {expiry}")
+    ref, _prev = _spy_quote_sync()          # XSP tracks SPY within a fraction of a percent
+    if ref:
+        insts = [c for c in insts
+                 if abs(_rh_sf(c.get("strike_price")) - ref) <= _MINI_STRIKE_WINDOW * ref]
+    byid = {c.get("id"): c for c in insts if c.get("id")}
+    ids = list(byid)
+    md_all = []
+    for i in range(0, len(ids), 40):
+        md = request_get("https://api.robinhood.com/marketdata/options/", "results",
+                         {"ids": ",".join(ids[i:i + 40])}) or []
+        md_all += [m for m in md if m]
+    options = _mini_normalize(sym, expiry, byid, md_all)
+    n_iv = sum(1 for o in options if o["iv"] > 0)
+    n_oi = sum(1 for o in options if o["oi"] > 0)
+    if min(n_iv, n_oi) < 20:
+        raise EdgeError(f"RH {sym} chain too thin (iv:{n_iv} oi:{n_oi}) for {expiry}")
+    spot = _parity_spot(options)
+    if spot <= 0:
+        raise EdgeError(f"RH {sym} chain has no call/put pair to set a spot for {expiry}")
+    open_now = _market_open_et()
+    fresh = {"feed": "robinhood", "marketOpen": open_now,
+             "verdict": "live" if open_now else "last-close", "stale": (not open_now),
+             "paritySpot": round(spot, 2), "strikesWithIV": n_iv, "strikesWithOI": n_oi}
+    return {"spot": spot, "options": options, "source": "robinhood_live", "freshness": fresh,
+            "asof": _dt.datetime.now(ET).strftime("%Y-%m-%dT%H:%M:%S")}
+
+
+async def _mini_chain_cached(sym: str, expiry: str) -> dict:
+    """Cached _mini_chain_sync (RH_CHAIN_TTL), keyed by symbol and expiry. Raises like it."""
+    import asyncio
+    key = f"minichain:{sym}:{expiry}"
+    hit = _cache.get(key)
+    if hit and (time.monotonic() - hit[1]) < RH_CHAIN_TTL:
+        return hit[0]
+    ch = await asyncio.to_thread(_mini_chain_sync, sym, expiry)
+    _cache.put(key, (ch, time.monotonic()))
+    return ch
+
+
+def _mini_map(spot: float, opts: list) -> Optional[dict]:
+    """zero_dte_exposure's dashboard fields for one symbol's own book; None when nothing is usable."""
+    comp = _gex_components(spot, opts)
+    if not comp:
+        return None
+    flip = _gamma_flip(spot, comp)
+    call, put, net = _per_strike(comp)
+    call_above = {k: v for k, v in call.items() if k >= spot}
+    put_below = {k: v for k, v in put.items() if k <= spot}
+    cw = max(call_above.items(), key=lambda kv: kv[1]) if call_above else None
+    pw = max(put_below.items(), key=lambda kv: kv[1]) if put_below else None
+    top_abs = sorted(net.items(), key=lambda kv: abs(kv[1]), reverse=True)[:5]
+    total = comp["total"]
+    return {
+        "totalGEX": round(total, 0), "totalGEX_$mm_per_1pct": _mm(total),
+        "regime": "long gamma (pinning / mean-revert)" if total > 0 else "short gamma (trend / amplify)",
+        "gammaFlip": round(flip, 2) if flip else None,
+        "spotVsFlip": (None if not flip else ("above flip" if spot > flip else "below flip")),
+        "callWall": ({"strike": cw[0], "gamma_$mm": _mm(cw[1])} if cw else None),
+        "putWall": ({"strike": pw[0], "gamma_$mm": _mm(pw[1])} if pw else None),
+        "maxPainPin": _max_pain(opts),
+        "expectedMove": _expected_move(spot, opts),
+        "gammaConcentration": [{"strike": k, "netGamma_$mm": _mm(v)} for k, v in top_abs],
+        "contractsUsed": int(len(comp["K"])),
+        "openInterest": int(sum(o["oi"] for o in opts)),
+    }
+
+
+def _spx_in_terms(z: dict, ratio: float) -> dict:
+    """A zero_dte_exposure (SPX/SPXW) result's levels divided by `ratio` (SPX points per unit of the
+    symbol), so they read in the symbol's own price terms."""
+    def cv(x):
+        return round(float(x) / ratio, 2) if (x is not None and ratio) else None
+    em = z.get("expectedMove") or {}
+    return {"ratio": round(ratio, 4), "spxSpot": z.get("spot"), "spxExpiration": z.get("expiration"),
+            "regime": z.get("regime"), "spot": cv(z.get("spot")), "gammaFlip": cv(z.get("gammaFlip")),
+            "callWall": cv((z.get("callWall") or {}).get("strike")),
+            "putWall": cv((z.get("putWall") or {}).get("strike")),
+            "maxPainPin": cv(z.get("maxPainPin")), "expectedMovePts": cv(em.get("expectedMovePts"))}
+
+
+def _mini_print_check(sym: str, q: dict) -> Optional[dict]:
+    """Independent E*TRADE prints for SPX and the symbol, with their ratio only when both carry the same
+    quote status (both live, or both the closing print), so the two prints are from the same moment."""
+    spx_q, sym_q = (q or {}).get("SPX") or {}, (q or {}).get(sym) or {}
+    if not (spx_q.get("value") and sym_q.get("value")):
+        return None
+    same = (spx_q.get("quoteStatus") or "") == (sym_q.get("quoteStatus") or "")
+    return {"spxPrint": spx_q["value"], "symbolPrint": sym_q["value"], "source": "etrade_market",
+            "status": f"SPX {spx_q.get('quoteStatus')}, {sym} {sym_q.get('quoteStatus')}",
+            "ratio": round(spx_q["value"] / sym_q["value"], 4) if same else None}
+
+
+@mcp.tool()
+async def spy_xsp_zero_dte(symbol: str = "SPY", expiration: Optional[str] = None) -> dict:
+    """0DTE dashboard for SPY or XSP (Mini-SPX) from the symbol's OWN option chain at Robinhood: GEX,
+    zero-gamma flip, call/put walls, max-pain pin and expected move, with the same math as
+    zero_dte_exposure, plus spxMap: the SPX/SPXW 0DTE levels in the symbol's price terms.
+
+    `symbol` is 'SPY' or 'XSP'. Today's expiry by default (the nearest one, with a note, when nothing
+    expires today); pass `expiration` (YYYY-MM-DD) for another date. XSP is SPX/10 by definition. SPY is
+    about SPX/10, but SPY's dividends move the ratio, so it is measured: E*TRADE's SPX and SPY prints when
+    both are from the same moment, else both parity spots from the same snapshot. The SPX book is far
+    larger and sets the regime; XSP's own book is thin, so lean on spxMap for XSP. Read-only.
+    """
+    import asyncio
+    sym = (symbol or "SPY").strip().upper()
+    if sym not in _MINI_SYMBOLS:
+        return {"error": f"symbol must be SPY or XSP, not {symbol!r}."}
+    out: dict = {"symbol": sym, "product": _MINI_SYMBOLS[sym]}
+    notes = []
+    exp = expiration
+    if not exp:
+        today = _today_et().isoformat()
+        try:
+            exps = await asyncio.to_thread(_mini_expiries_sync, sym)
+        except EdgeError as exc:
+            return {**out, "error": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {**out, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        upcoming = [e for e in exps if e >= today]
+        if not upcoming:
+            return {**out, "error": f"Robinhood lists no {sym} expirations from {today} on."}
+        exp = upcoming[0]
+        if exp != today:
+            notes.append(f"No {sym} contracts expire today; showing the nearest expiry {exp}.")
+    out["expiration"] = exp
+
+    # 1. The symbol's own book.
+    ch = None
+    try:
+        ch = await _mini_chain_cached(sym, exp)
+    except EdgeError as exc:
+        out["ownBookError"] = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        out["ownBookError"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    own_spot = None
+    if ch:
+        own_spot = ch["spot"]
+        out.update({"spot": round(own_spot, 2), "asof": ch.get("asof"), "source": ch.get("source"),
+                    "freshness": ch.get("freshness")})
+        m = _mini_map(own_spot, ch["options"])
+        if m:
+            out.update(m)
+            if m["openInterest"] < _MINI_THIN_OI:
+                notes.append(f"{sym}'s own book is thin ({m['openInterest']:,} contracts open in the "
+                             f"window), so its walls are noisy; lean on spxMap.")
+        else:
+            out["ownBookError"] = "No valid contracts (need OI and IV)."
+
+    # 2. Independent prints (E*TRADE), when that feed answers.
+    try:
+        q = await asyncio.to_thread(_etrade_index_quote_sync, f"SPX,{sym}")
+    except Exception:  # noqa: BLE001
+        q = {}
+    pc = _mini_print_check(sym, q)
+    if pc:
+        out["printCheck"] = pc
+
+    # 3. The SPX levels in this symbol's terms.
+    try:
+        z = await zero_dte_exposure()
+    except Exception as exc:  # noqa: BLE001
+        z = {"error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+    if z.get("error"):
+        out["spxMapError"] = z["error"]
+    else:
+        if sym == "XSP":
+            ratio, how = 10.0, "XSP is SPX/10 by definition"
+        elif pc and pc.get("ratio"):
+            ratio, how = pc["ratio"], f"E*TRADE prints ({pc['status']})"
+        elif own_spot:
+            ratio, how = z["spot"] / own_spot, "SPX and SPY parity spots, same snapshot"
+        else:
+            ratio, how = None, None
+        if ratio:
+            sm = _spx_in_terms(z, ratio)
+            sm["ratioSource"] = how
+            if sym == "XSP" and own_spot:
+                sm["xspSpotMinusSpxOver10"] = round(own_spot - z["spot"] / 10.0, 2)
+            out["spxMap"] = sm
+            if z.get("expiration") and z.get("expiration") != exp:
+                notes.append(f"spxMap is the SPX {z.get('expiration')} book; {sym} is {exp}.")
+        else:
+            out["spxMapError"] = f"No {sym} spot or prints to convert the SPX levels with."
+    if notes:
+        out["note"] = " ".join(notes)
+    return out
+
 if __name__ == "__main__":
     main()

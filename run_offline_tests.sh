@@ -15,6 +15,10 @@ if [ -f test_b20_eod_date.py ] && [ -n "$TE_LIVE" ]; then
   echo "== B20 eod_wrap date =="; PYTHONPATH="$(pwd)" "$PY" test_b20_eod_date.py
 fi
 
+if [ -f test_spy_xsp.py ]; then
+  echo "== SPY/XSP 0DTE map =="; PYTHONPATH="$(pwd)" "$PY" test_spy_xsp.py
+fi
+
 if [ -f test_b26_rh_challenge.py ]; then
   echo "== B26 RH challenge fail-fast =="; PYTHONPATH="$(pwd)" "$PY" test_b26_rh_challenge.py 2>/dev/null
 fi
