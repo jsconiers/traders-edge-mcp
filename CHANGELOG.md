@@ -35,7 +35,9 @@ All notable changes to this project are documented here. Format loosely follows
   20,000 contracts open in the +/-10% strike window), which XSP usually is: lean on `spxMap` there.
 - Degrades in pieces: a failed own-book read still returns `spxMap`, and a failed SPX map still returns
   the own book. Read-only; no order path.
-- `test_spy_xsp.py` (29 offline checks, stubbed broker) joins `run_offline_tests.sh`.
+- `spxMap` reads `zero_dte_exposure`'s `expiration: "today"` as today's date. Read literally, it put a false
+  "different book" note on every live 0DTE call (caught on the first live run, 2026-12-08).
+- `test_spy_xsp.py` (31 offline checks, stubbed broker) joins `run_offline_tests.sh`.
 
 ### Fixed — B16: the discipline gate was measuring gross dollars against a net target
 

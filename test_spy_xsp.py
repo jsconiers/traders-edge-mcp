@@ -125,6 +125,13 @@ stub(sym_chain=None, chain_error="down")
 r = run(symbol="XSP", expiration=EXP)
 ck("XSP: spxMap even without its own book", r.get("spxMap", {}).get("callWall") == 730.0)
 
+# ---- zero_dte_exposure names today's expiry "today" (caught live 2026-12-08)
+TODAY = T._today_et().isoformat()
+stub(sym_chain=chain("SPY", 728.0, 735, 725), quotes=same, z={**SPX_Z, "expiration": "today"})
+r = run(symbol="SPY", expiration=TODAY)
+ck("'today' reads as today's date", r["spxMap"]["spxExpiration"] == TODAY)
+ck("no false book-mismatch note", "spxMap is the SPX" not in r.get("note", ""))
+
 # ---- guards
 ck("rejects other symbols", "error" in run(symbol="QQQ"))
 stub(sym_chain=chain("SPY", 728.0, 735, 725), expiries=["2001-01-02"])

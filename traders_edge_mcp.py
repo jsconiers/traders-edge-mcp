@@ -7586,7 +7586,10 @@ def _spx_in_terms(z: dict, ratio: float) -> dict:
     def cv(x):
         return round(float(x) / ratio, 2) if (x is not None and ratio) else None
     em = z.get("expectedMove") or {}
-    return {"ratio": round(ratio, 4), "spxSpot": z.get("spot"), "spxExpiration": z.get("expiration"),
+    exp = z.get("expiration")
+    if exp == "today":                  # zero_dte_exposure names today's expiry "today", not a date
+        exp = _today_et().isoformat()
+    return {"ratio": round(ratio, 4), "spxSpot": z.get("spot"), "spxExpiration": exp,
             "regime": z.get("regime"), "spot": cv(z.get("spot")), "gammaFlip": cv(z.get("gammaFlip")),
             "callWall": cv((z.get("callWall") or {}).get("strike")),
             "putWall": cv((z.get("putWall") or {}).get("strike")),
@@ -7693,8 +7696,8 @@ async def spy_xsp_zero_dte(symbol: str = "SPY", expiration: Optional[str] = None
             if sym == "XSP" and own_spot:
                 sm["xspSpotMinusSpxOver10"] = round(own_spot - z["spot"] / 10.0, 2)
             out["spxMap"] = sm
-            if z.get("expiration") and z.get("expiration") != exp:
-                notes.append(f"spxMap is the SPX {z.get('expiration')} book; {sym} is {exp}.")
+            if sm.get("spxExpiration") and sm["spxExpiration"] != exp:
+                notes.append(f"spxMap is the SPX {sm['spxExpiration']} book; {sym} is {exp}.")
         else:
             out["spxMapError"] = f"No {sym} spot or prints to convert the SPX levels with."
     if notes:
