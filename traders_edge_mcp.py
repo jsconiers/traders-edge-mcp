@@ -768,7 +768,21 @@ async def _load_chain_smart(zero_dte: bool = False, expiration: Optional[str] = 
                 log.warning("RH chain: SESSION EXPIRED (%s) -- %s", str(exc)[:80], RH_REAUTH_HINT)
             else:
                 log.info("RH chain unavailable (%s); falling back to CBOE delayed", str(exc)[:140])
-    ch = dict(await _load_chain())
+    try:
+        ch = dict(await _load_chain())
+    except EdgeError as exc:
+        # B27: all-expiration (or post-RH-failure) path with CBOE down. Serve today's RH book rather
+        # than nothing, and say plainly that the scope shrank to 0DTE.
+        if prefer_rh and root.upper() in ("SPXW", "ALL"):
+            rh_ch = await _rh_chain_cached(_today_et().isoformat())
+            if rh_ch is not None:
+                rh_ch = dict(rh_ch)
+                fr = dict(rh_ch.get("freshness") or {})
+                fr["scopeFallback"] = ("CBOE unreachable (%s): all-expiration book unavailable, "
+                                       "showing TODAY's SPXW expiry only." % str(exc)[:60])
+                rh_ch["freshness"] = fr
+                return await _verify_parity_spot(rh_ch)
+        raise
     ch["source"] = "cboe_delayed"
     ch["freshness"] = _staleness(ch.get("asof"))
     # B21: validate the CBOE spot too. _staleness() judges freshness by the chain's OWN age, so a
@@ -808,6 +822,16 @@ async def traders_edge_status() -> dict:
     except EdgeError as exc:
         out["reachable"] = False
         out["error"] = str(exc)
+        # B27: CBOE down is not "no data" -- the 0DTE tools run on the Robinhood live chain.
+        try:
+            rh_ch = await _rh_chain_cached(_today_et().isoformat())
+            if rh_ch and rh_ch.get("options"):
+                out["fallback"] = {"source": "robinhood_live", "spot": round(rh_ch["spot"], 2),
+                                   "contracts": len(rh_ch["options"]),
+                                   "freshness": rh_ch.get("freshness"),
+                                   "note": "CBOE unreachable; 0DTE tools are serving the RH live chain."}
+        except Exception as exc2:  # noqa: BLE001
+            out["fallback"] = {"source": None, "error": str(exc2)[:160]}
     out["latency_ms"] = round((time.monotonic() - t0) * 1000, 1)
     return out
 
@@ -1210,14 +1234,79 @@ async def dealer_exposure(
 
 
 # ---- vol complex -----------------------------------------------------------
+# B27 (2026-12-07): CBOE's delayed_quotes CDN started answering 403 Forbidden (redirecting to
+# cdn-api.cboe.com). Every vol gauge went null, which also blanked vix_complex, vix_term_structure,
+# regime_classifier and morning_brief's vol block. Vol indices now fall back to E*TRADE's real-time
+# index quotes (verified 2026-12-07: VIX, VIX9D, VIX3M, VVIX served REALTIME; VIX1D and SKEW not
+# carried), then Robinhood's index endpoint. _vol_src records where each value came from.
+_VOL_FALLBACK_SYMS = ",".join(c[0] for c in VOL_INDICES)
+_cboe_quote_down: dict = {"until": 0.0, "error": None}
+CBOE_DOWN_RETRY_SEC = 300.0
+_vol_src: dict = {}
+_vol_fb_lock = None
+
+
+async def _vol_fallback_quotes() -> dict:
+    """One batched E*TRADE (then RH) index pull for the whole vol set, shared by parallel callers."""
+    import asyncio
+    global _vol_fb_lock
+    if _vol_fb_lock is None:
+        _vol_fb_lock = asyncio.Lock()
+    async with _vol_fb_lock:
+        hit = _cache.get("__volfb__")
+        if hit is not None and (time.monotonic() - hit[1]) < 20.0:
+            return hit[0]
+        out: dict = {}
+        try:
+            et = await asyncio.to_thread(_etrade_index_quote_sync, _VOL_FALLBACK_SYMS)
+        except Exception:  # noqa: BLE001
+            et = {}
+        for k, row in (et or {}).items():
+            if row.get("value"):
+                out[k] = (float(row["value"]),
+                          "etrade_market" + ("" if row.get("realtime") else " (DELAYED)"))
+        missing = [c[0] for c in VOL_INDICES if c[0] not in out]
+        if missing:
+            try:
+                rh = await asyncio.to_thread(_rh_index_quote_sync, ",".join(missing))
+            except Exception:  # noqa: BLE001
+                rh = {}
+            for k, row in (rh or {}).items():
+                if row.get("value") and k not in out:
+                    out[k] = (float(row["value"]), "robinhood_index")
+        _cache.put("__volfb__", (out, time.monotonic()))
+        return out
+
+
 async def _vol_index(sym: str) -> Optional[float]:
-    try:
-        data = await _get_json(CBOE_QUOTE_URL.format(sym=sym), QUOTE_TTL)
-    except EdgeError:
-        return None
-    d = data.get("data", {}) or {}
-    v = d.get("current_price")
-    return float(v) if v is not None else None
+    if time.time() >= _cboe_quote_down["until"]:
+        try:
+            data = await _get_json(CBOE_QUOTE_URL.format(sym=sym), QUOTE_TTL)
+            d = data.get("data", {}) or {}
+            v = d.get("current_price")
+            if v is not None:
+                _vol_src[sym] = "cboe_delayed"
+                return float(v)
+        except Exception as exc:  # noqa: BLE001 -- 403/timeout/bad JSON all mean "use the fallback"
+            _cboe_quote_down.update(until=time.time() + CBOE_DOWN_RETRY_SEC, error=str(exc)[:160])
+            log.warning("B27: CBOE quote CDN failed (%s); vol indices -> E*TRADE/RH for %ds",
+                        str(exc)[:80], int(CBOE_DOWN_RETRY_SEC))
+    fb = await _vol_fallback_quotes()
+    hit = fb.get(sym.upper())
+    if hit:
+        _vol_src[sym] = hit[1]
+        return hit[0]
+    _vol_src[sym] = None
+    return None
+
+
+def _vol_asof(syms) -> str:
+    srcs = sorted({_vol_src.get(s) for s in syms if _vol_src.get(s)})
+    if not srcs:
+        return "unavailable (CBOE, E*TRADE and Robinhood index all failed)"
+    if srcs == ["cboe_delayed"]:
+        return "CBOE delayed (~15 min)"
+    return "mixed: " + ", ".join(srcs)
 
 
 def _vix_band(v: float) -> str:
@@ -1240,10 +1329,11 @@ async def vix_complex() -> dict:
     import asyncio
     syms = [c[0] for c in VOL_INDICES]
     vals = await asyncio.gather(*[_vol_index(s) for s in syms])
-    out: dict = {"asof": "CBOE delayed (~15 min)"}
+    out: dict = {"asof": _vol_asof(syms)}
     table = {}
     for (sym, _key, desc), v in zip(VOL_INDICES, vals):
-        table[sym] = {"value": round(v, 2) if v is not None else None, "desc": desc}
+        table[sym] = {"value": round(v, 2) if v is not None else None, "desc": desc,
+                      "source": _vol_src.get(sym)}
     out["indices"] = table
     vix = table.get("VIX", {}).get("value")
     vix1d = table.get("VIX1D", {}).get("value")
@@ -1273,14 +1363,15 @@ async def vix_term_structure() -> dict:
     vals = await asyncio.gather(*[_vol_index(s) for s, _ in order])
     curve = []
     for (sym, dte), v in zip(order, vals):
-        curve.append({"index": sym, "tenorDays": dte, "value": round(v, 2) if v is not None else None})
+        curve.append({"index": sym, "tenorDays": dte, "value": round(v, 2) if v is not None else None,
+                      "source": _vol_src.get(sym)})
     v9 = next((c["value"] for c in curve if c["index"] == "VIX9D"), None)
     v3m = next((c["value"] for c in curve if c["index"] == "VIX3M"), None)
     regime, ratio = None, None
     if v9 and v3m and v3m > 0:
         ratio = round(v9 / v3m, 3)
         regime = "backwardation (stress)" if ratio > 1.0 else "contango (calm)"
-    return {"asof": "CBOE delayed (~15 min)", "curve": curve,
+    return {"asof": _vol_asof([s for s, _ in order]), "curve": curve,
             "vix9d_vix3m_ratio": ratio, "regime": regime}
 
 
@@ -6105,18 +6196,20 @@ async def feed_health() -> dict:
             out["chainError"] = str(exc)[:160]
             if attempt == 0:
                 await asyncio.sleep(0.8)
-    if not ch:
+    # B27: CBOE going down (403 since 2026-12-07) used to return DOWN right here -- before the
+    # Robinhood live chain, which the 0DTE tools actually use as PRIMARY, was even probed. Now a
+    # dead CBOE only marks the cboeChain feed DOWN and the composite is judged on RH + live print.
+    cboe_down = not ch
+    if cboe_down:
+        ch = {}
         out["reachable"] = False
-        out["verdict"] = "DOWN"
-        out["recommendation"] = ("CBOE chain unreachable - do not rely on gamma levels; price off your "
-                                 "broker quote until it recovers.")
-        return out
     chain_spot = ch.get("spot")
-    stl = _staleness(ch.get("asof"))
-    out["reachable"] = True
-    out["chainSpot"] = round(chain_spot, 2) if chain_spot else None
-    out["freshness"] = stl
-    out["contracts"] = len(ch.get("options") or [])
+    stl = _staleness(ch.get("asof")) if not cboe_down else {"verdict": "down", "ageMin": None}
+    if not cboe_down:
+        out["reachable"] = True
+        out["chainSpot"] = round(chain_spot, 2) if chain_spot else None
+        out["freshness"] = stl
+        out["contracts"] = len(ch.get("options") or [])
 
     # B3: the 0DTE tools now use the Robinhood LIVE chain as PRIMARY (CBOE is only the fallback),
     # so surface RH's health here too -- otherwise feed_health can report "OK" about a feed the
@@ -6183,14 +6276,20 @@ async def feed_health() -> dict:
     out["basisSource"] = src
     out["spxLiveEst"] = spx_est
     out["gapVsChainPts"] = round(spx_est - chain_spot, 1) if (spx_est and chain_spot) else None
-    if not spx_live and src == "uncalibrated":
+    if cboe_down:
+        out["source"] = "Robinhood live chain (CBOE unreachable) + live SPX/SPY overlay"
+    if not spx_live and src == "uncalibrated" and not cboe_down:
         out["CANNOT_VERIFY"] = True
         out["warning"] = ("No independent live SPX print (Robinhood index endpoint AND E*TRADE both "
                           "unavailable) and no cached basis. spxLiveEst is derived FROM chainSpot, so "
                           "it EQUALS chainSpot and gapVsChainPts is meaningless -- this tool cannot "
                           "detect staleness right now. Price off your broker quote.")
     v = stl["verdict"]
-    if v == "stale":
+    if v == "down":
+        out["verdict"] = "DOWN"
+        out["recommendation"] = ("CBOE chain unreachable. 0DTE maps run on the Robinhood live chain "
+                                 "(see rhChain / compositeVerdict); all-expiration GEX is unavailable.")
+    elif v == "stale":
         out["verdict"] = "STALE"
         out["recommendation"] = ("Chain spot is lagging >20 min while the market is open - trust "
                                  "spxLiveEst over chainSpot for distance-to-flip/walls.")

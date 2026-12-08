@@ -5,6 +5,25 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed — B27: CBOE's delayed-quote CDN went 403 and took the vol gauges and feed_health with it
+
+- On 2026-12-07 `cdn.cboe.com/api/global/delayed_quotes/*` began answering **403 Forbidden**
+  (redirecting to `cdn-api.cboe.com`). The 0DTE maps were unaffected (Robinhood live chain is
+  primary since B3), but four things broke:
+  - **Vol indices** (`vix_complex`, `vix_term_structure`, `regime_classifier`, `morning_brief` vol)
+    all went null. `_vol_index` now falls back to E*TRADE's real-time index quotes, then Robinhood's
+    index endpoint, in one batched call. CBOE is negative-cached for 5 minutes after a failure so
+    it is not hammered. E*TRADE carries VIX, VIX9D, VIX3M and VVIX; **VIX1D and SKEW stay null**
+    rather than being guessed. Each value now carries its `source`, and `asof` names it.
+  - **`feed_health`** returned `DOWN` before probing the Robinhood chain the maps actually use.
+    It now marks only the `cboeChain` feed DOWN and judges `compositeVerdict` on RH + a live SPX print.
+  - **`traders_edge_status`** now reports the RH live-chain fallback when CBOE is unreachable.
+  - **All-expiration GEX** (`gamma_exposure` without `zero_dte`) falls back to today's RH SPXW book
+    with an explicit `freshness.scopeFallback` note instead of erroring.
+- `test_b27_cboe_down.py` (9 offline probes) joins `run_offline_tests.sh`.
+- Known, unrelated: `test_b24_morning_brief.py` has two failing probes that also fail on the
+  pre-B27 file (backup `traders_edge_mcp.py.bak-cboe403-20261207`).
+
 ### Added — `spy_xsp_zero_dte`: SPY's and XSP's own 0DTE maps
 
 - **`spy_xsp_zero_dte(symbol="SPY"|"XSP", expiration=None)`** maps a symbol's OWN 0DTE book from its
