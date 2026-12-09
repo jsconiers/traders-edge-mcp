@@ -5,6 +5,29 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed — B28: an expired Robinhood login masqueraded as "no contracts today"
+
+- On 2026-12-09 the 7-day Robinhood session expired. `feed_health` reported `NO_TODAY_EXPIRY`,
+  `spy_xsp_zero_dte` reported "chain too thin (iv:0 oi:0)" and rolled onto tomorrow's book, and
+  `morning_brief` returned null levels with no reason. robin_stocks turns a 401 into `None`/`[None]`,
+  which read as an empty market.
+  - **Session probe.** When Robinhood comes back empty (no chain_id, no instruments, or zero IV *and*
+    zero OI), `_rh_check_session` makes one cheap authenticated call (cached 30s). A dead login now
+    raises `SESSION_EXPIRED` with the re-auth command; a live one keeps the old message.
+  - **Shared login.** traders-edge and robinhood-local already share `~/.robinhood/robinhood.pickle`,
+    but this server latched its in-memory token forever. It now records the pickle's mtime at login
+    and reloads when `rh_reauth.py` or robinhood-local rewrites it, so one re-auth fixes both with
+    no Claude Desktop restart.
+  - **`feed_health`** reports `rhChain.verdict = SESSION_EXPIRED` (with `since` and `action`).
+    **`morning_brief`** adds `levels.error` / `levels.action` whenever levels are null.
+    **`zero_dte_exposure`**, when CBOE is also down, names the login as the cause.
+  - **`spy_xsp_zero_dte`** asks for today's expiry directly before consulting RH's chain-level
+    `expiration_dates`, which intermittently omits the same-day expiry (the SPXW path has avoided
+    this since July). A dead login returns `error` + `action` instead of rolling to another date.
+  - Null-safe `chain_id` probes for SPXW, SPY and XSP (`[None]` no longer null-derefs).
+- `test_b28_rh_session.py` (19 offline probes) joins `run_offline_tests.sh`. `test_spy_xsp.py`'s stub
+  now refuses unlisted dates, as Robinhood does, so its nearest-expiry cases still exercise the fallback.
+
 ### Fixed — B27: CBOE's delayed-quote CDN went 403 and took the vol gauges and feed_health with it
 
 - On 2026-12-07 `cdn.cboe.com/api/global/delayed_quotes/*` began answering **403 Forbidden**

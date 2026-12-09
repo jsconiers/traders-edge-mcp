@@ -387,7 +387,7 @@ def _rh_chain_id_sync():
         return _rh_chain_id_cache["id"]
     probe = request_get("https://api.robinhood.com/options/instruments/", "results",
                         {"chain_symbol": "SPXW", "state": "active"}) or []
-    cid = probe[0].get("chain_id") if probe else None
+    cid = (probe[0] or {}).get("chain_id") if probe else None
     if cid:
         _rh_chain_id_cache.update(id=cid, ts=now)
     return cid
@@ -413,6 +413,7 @@ def _rh_chain_sync(expiry: str) -> dict:
     _rh_login_sync()
     cid = _rh_chain_id_sync()
     if not cid:
+        _rh_check_session("SPXW chain_id unresolved")
         raise EdgeError("RH SPXW chain_id unresolved")
     insts = []
     for ot in ("call", "put"):
@@ -421,6 +422,7 @@ def _rh_chain_sync(expiry: str) -> dict:
                              "state": "active", "type": ot}) or []
         insts += found
     if not insts:
+        _rh_check_session(f"no SPXW instruments for {expiry}")
         raise EdgeError(f"RH returned no SPXW instruments for {expiry}")
     if len(insts) > 1500:
         try:
@@ -462,6 +464,8 @@ def _rh_chain_sync(expiry: str) -> dict:
     n_iv = sum(1 for o in options if o["iv"] > 0)
     n_oi = sum(1 for o in options if o["oi"] > 0)
     if min(n_iv, n_oi) < 20:
+        if n_iv == 0 and n_oi == 0:
+            _rh_check_session(f"SPXW {expiry} came back with no IV and no OI")
         raise EdgeError(f"RH SPXW chain too thin (iv:{n_iv} oi:{n_oi}) for {expiry}")
     strikes = sorted({o["strike"] for o in options})
     cmid = {o["strike"]: o["mid"] for o in options if o["cp"] == "C"}
@@ -496,6 +500,7 @@ async def _rh_chain_cached(expiry: str) -> Optional[dict]:
         log.info("RH has no chain for %s (%s)", expiry, str(exc)[:120])
         return None
     _cache.put(f"rhchain:{expiry}", (ch, time.monotonic()))
+    _rh_auth_state.update(expired=False, since=None, error=None, ok=True, checked=time.monotonic())
     return ch
 
 
@@ -782,6 +787,9 @@ async def _load_chain_smart(zero_dte: bool = False, expiration: Optional[str] = 
                                        "showing TODAY's SPXW expiry only." % str(exc)[:60])
                 rh_ch["freshness"] = fr
                 return await _verify_parity_spot(rh_ch)
+        if _rh_auth_state["expired"]:
+            # B28: both sources down; the actionable one is the Robinhood login.
+            raise EdgeError(f"{_rh_auth_state['error']} CBOE is also unreachable ({str(exc)[:60]}).")
         raise
     ch["source"] = "cboe_delayed"
     ch["freshness"] = _staleness(ch.get("asof"))
@@ -2290,6 +2298,11 @@ RH_PICKLE_DIR_DEFAULT = os.path.expanduser("~/.robinhood")
 RH_CACHE_TTL = 60.0
 _rh_logged_in = False
 _rh_cache = {"ts": 0.0, "data": None}
+# B28: the pickle's mtime when THIS process last logged in. The pickle is shared with the
+# robinhood-local server and rh_reauth.py; when either rewrites it, adopt that session.
+_rh_login_mtime = {"v": None}
+# B28: last known auth state, so "no contracts" can be told apart from "logged out".
+_rh_auth_state = {"expired": False, "since": None, "error": None, "checked": 0.0, "ok": None}
 
 
 def _occ_symbol(root: str, expiry: str, cp: str, strike) -> str:
@@ -2302,7 +2315,8 @@ RH_REAUTH_HINT = (
     "cd ~/Claude/MCP/traders-edge-mcp && .venv/bin/python rh_reauth.py  -- approve the device "
     "prompt in the Robinhood app if asked. Do NOT delete the old pickle first: it carries the "
     "trusted device token, and a new device guarantees a verification challenge. No restart needed; "
-    "the server picks up the new session on its next call.")
+    "the server picks up the new session on its next call. The login is shared with the "
+    "robinhood-local server (same ~/.robinhood pickle), so re-authing either one fixes both.")
 
 
 def _rh_auth_failed(exc: BaseException) -> bool:
@@ -2373,7 +2387,13 @@ def _rh_harden() -> None:
 def _rh_login_sync() -> None:
     global _rh_logged_in
     if _rh_logged_in:
-        return
+        cur = _rh_pickle_mtime()
+        if cur is None or cur == _rh_login_mtime["v"]:
+            return
+        # B28: the shared pickle changed under us (rh_reauth.py or robinhood-local logged in
+        # again). The in-memory token is the OLD one; reload so both servers use one session.
+        log.info("B28: Robinhood session file changed since this process logged in; reloading it.")
+        _rh_logged_in = False
     try:
         import robin_stocks.robinhood as rh
         from dotenv import load_dotenv
@@ -2403,6 +2423,40 @@ def _rh_login_sync() -> None:
                     "the server. %s", RH_REAUTH_HINT)
         raise EdgeError("Robinhood SESSION_EXPIRED (verification required). " + RH_REAUTH_HINT)
     _rh_logged_in = True
+    _rh_login_mtime["v"] = _rh_pickle_mtime()
+    _rh_auth_state.update(expired=False, since=None, error=None)
+
+
+def _rh_session_ok_sync(max_age: float = 30.0) -> bool:
+    """B28: cheap authenticated probe, cached `max_age` seconds. robin_stocks' request_get turns a
+    401 into None / [None], so an empty instrument list or a chain with zero IV and zero OI is
+    ambiguous on its own -- this tells "logged out" from "nothing listed"."""
+    now = time.monotonic()
+    if _rh_auth_state["ok"] is not None and (now - _rh_auth_state["checked"]) < max_age:
+        return bool(_rh_auth_state["ok"])
+    try:
+        import robin_stocks.robinhood as rh
+        ok = bool(rh.load_account_profile())
+    except Exception:  # noqa: BLE001
+        ok = False
+    _rh_auth_state.update(ok=ok, checked=now)
+    return ok
+
+
+def _rh_check_session(context: str) -> None:
+    """B28: call when Robinhood came back empty. If the session is dead, drop the latched login and
+    raise SESSION_EXPIRED naming the real cause, instead of letting the caller report "no contracts
+    expire today" or "chain too thin (iv:0 oi:0)" -- both seen on 2026-12-09 with an expired login."""
+    global _rh_logged_in
+    if _rh_session_ok_sync():
+        return
+    _rh_logged_in = False
+    if not _rh_auth_state["expired"]:
+        _rh_auth_state["since"] = _dt.datetime.now(ET).strftime("%Y-%m-%dT%H:%M:%S")
+    msg = f"Robinhood SESSION_EXPIRED ({context}). " + RH_REAUTH_HINT
+    _rh_auth_state.update(expired=True, error=msg[:200])
+    log.warning("B28: %s", msg[:200])
+    raise EdgeError(msg)
 
 
 def _rh_collect_sync() -> list:
@@ -5259,6 +5313,14 @@ async def morning_brief() -> dict:
         "earningsNext7d": [{"symbol": r["symbol"], "date": r["date"], "session": r.get("session"),
                             "daysAway": r["daysAway"]} for r in earnings_soon],
     }
+    # B28: null levels used to arrive with no reason. Name it, and the fix when it is the login.
+    if out["levels"].get("spot") is None:
+        if _rh_auth_state["expired"]:
+            out["levels"]["error"] = _rh_auth_state["error"]
+            out["levels"]["action"] = RH_REAUTH_HINT
+        else:
+            out["levels"]["error"] = (z.get("error") or "0DTE map unavailable (zero_dte_exposure "
+                                      "returned no levels; run feed_health).")
     # B25: when the macro backdrop and dealer gamma point opposite ways, say so explicitly and say
     # which one governs entries. Silence here is what let a calm macro read override a short-gamma tape.
     _g, _m = (z.get("regime") or "").lower(), (rg.get("regime") or "")
@@ -6236,6 +6298,12 @@ async def feed_health() -> dict:
         elif not _is_trading_day(_today_et()):
             rh_probe = {"up": False, "verdict": "CLOSED",
                         "note": "Not a trading day; RH has no live 0DTE chain."}
+        elif _rh_auth_state["expired"]:
+            rh_probe = {"up": False, "verdict": "SESSION_EXPIRED",
+                        "error": _rh_auth_state["error"], "since": _rh_auth_state["since"],
+                        "action": RH_REAUTH_HINT,
+                        "note": "Chain, SPY/XSP maps, SPY overlay and P&L all depend on this "
+                                "session - expect them to fail together until re-auth."}
         else:
             rh_probe = {"up": False, "verdict": "NO_TODAY_EXPIRY",
                         "note": "RH returned no contracts expiring today (series may have rolled)."}
@@ -7443,7 +7511,7 @@ def _mini_chain_id_sync(sym: str) -> Optional[str]:
     probe = request_get("https://api.robinhood.com/options/instruments/", "results",
                         {"chain_symbol": sym, "state": "active"}) or []
     cid = next((p.get("chain_id") for p in probe
-                if (p.get("chain_symbol") or "").upper() == sym and p.get("chain_id")), None)
+                if p and (p.get("chain_symbol") or "").upper() == sym and p.get("chain_id")), None)
     if cid:
         _mini_chain_ids[sym] = (cid, time.monotonic())
     return cid
@@ -7455,6 +7523,7 @@ def _mini_expiries_sync(sym: str) -> list:
     _rh_login_sync()
     cid = _mini_chain_id_sync(sym)
     if not cid:
+        _rh_check_session(f"{sym} options chain unresolved")
         raise EdgeError(f"RH {sym} options chain unresolved")
     detail = request_get(f"https://api.robinhood.com/options/chains/{cid}/", "regular") or {}
     return sorted(detail.get("expiration_dates", []) or [])
@@ -7505,6 +7574,7 @@ def _mini_chain_sync(sym: str, expiry: str) -> dict:
     _rh_login_sync()
     cid = _mini_chain_id_sync(sym)
     if not cid:
+        _rh_check_session(f"{sym} options chain unresolved")
         raise EdgeError(f"RH {sym} options chain unresolved")
     insts = []
     for ot in ("call", "put"):
@@ -7512,6 +7582,7 @@ def _mini_chain_sync(sym: str, expiry: str) -> dict:
                              {"chain_id": cid, "expiration_dates": expiry,
                               "state": "active", "type": ot}) or []
     if not insts:
+        _rh_check_session(f"no {sym} instruments for {expiry}")
         raise EdgeError(f"RH returned no {sym} instruments for {expiry}")
     ref, _prev = _spy_quote_sync()          # XSP tracks SPY within a fraction of a percent
     if ref:
@@ -7528,6 +7599,8 @@ def _mini_chain_sync(sym: str, expiry: str) -> dict:
     n_iv = sum(1 for o in options if o["iv"] > 0)
     n_oi = sum(1 for o in options if o["oi"] > 0)
     if min(n_iv, n_oi) < 20:
+        if n_iv == 0 and n_oi == 0:
+            _rh_check_session(f"{sym} {expiry} came back with no IV and no OI")
         raise EdgeError(f"RH {sym} chain too thin (iv:{n_iv} oi:{n_oi}) for {expiry}")
     spot = _parity_spot(options)
     if spot <= 0:
@@ -7627,30 +7700,52 @@ async def spy_xsp_zero_dte(symbol: str = "SPY", expiration: Optional[str] = None
     out: dict = {"symbol": sym, "product": _MINI_SYMBOLS[sym]}
     notes = []
     exp = expiration
+    ch = None
+    preset_err = None
     if not exp:
         today = _today_et().isoformat()
+        # B28: ask for TODAY directly first. RH's chain-level expiration_dates intermittently omits
+        # the same-day expiry (see _chain_for); gating on it rolled this map onto tomorrow's book.
         try:
-            exps = await asyncio.to_thread(_mini_expiries_sync, sym)
+            ch = await _mini_chain_cached(sym, today)
+            exp = today
         except EdgeError as exc:
-            return {**out, "error": str(exc)}
+            if "SESSION_EXPIRED" in str(exc):
+                return {**out, "error": str(exc)[:240], "action": RH_REAUTH_HINT}
+            preset_err = str(exc)
         except Exception as exc:  # noqa: BLE001
-            return {**out, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
-        upcoming = [e for e in exps if e >= today]
-        if not upcoming:
-            return {**out, "error": f"Robinhood lists no {sym} expirations from {today} on."}
-        exp = upcoming[0]
-        if exp != today:
-            notes.append(f"No {sym} contracts expire today; showing the nearest expiry {exp}.")
+            preset_err = f"{type(exc).__name__}: {str(exc)[:160]}"
+        if not exp:
+            try:
+                exps = await asyncio.to_thread(_mini_expiries_sync, sym)
+            except EdgeError as exc:
+                err = {**out, "error": str(exc)}
+                if "SESSION_EXPIRED" in str(exc):
+                    err["action"] = RH_REAUTH_HINT
+                return err
+            except Exception as exc:  # noqa: BLE001
+                return {**out, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+            upcoming = [e for e in exps if e >= today]
+            if not upcoming:
+                return {**out, "error": f"Robinhood lists no {sym} expirations from {today} on."}
+            exp = upcoming[0]
+            if exp != today:
+                notes.append(f"No {sym} contracts expire today; showing the nearest expiry {exp}.")
+                preset_err = None
     out["expiration"] = exp
 
     # 1. The symbol's own book.
-    ch = None
-    try:
-        ch = await _mini_chain_cached(sym, exp)
-    except EdgeError as exc:
-        out["ownBookError"] = str(exc)
-    except Exception as exc:  # noqa: BLE001
-        out["ownBookError"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    if ch is None and preset_err is None:
+        try:
+            ch = await _mini_chain_cached(sym, exp)
+        except EdgeError as exc:
+            out["ownBookError"] = str(exc)
+            if "SESSION_EXPIRED" in str(exc):
+                out["action"] = RH_REAUTH_HINT
+        except Exception as exc:  # noqa: BLE001
+            out["ownBookError"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+    elif preset_err:
+        out["ownBookError"] = preset_err
     own_spot = None
     if ch:
         own_spot = ch["spot"]

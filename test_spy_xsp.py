@@ -46,11 +46,14 @@ SPX_Z = {"spot": 7290.0, "expiration": EXP, "regime": "short gamma (trend / ampl
 
 def stub(sym_chain=None, quotes=None, z=None, chain_error=None, expiries=None):
     T._cache.clear()
-    T._mini_expiries_sync = lambda sym: list(expiries if expiries is not None else [EXP])
+    exp_list = list(expiries if expiries is not None else [EXP])
+    T._mini_expiries_sync = lambda sym: list(exp_list)
 
     def fake_chain(sym, expiry):
         if chain_error:
             raise T.EdgeError(chain_error)
+        if expiry not in exp_list:   # B28: like RH, no contracts for an unlisted date
+            raise T.EdgeError(f"RH returned no {sym} instruments for {expiry}")
         opts = sym_chain
         return {"spot": T._parity_spot(opts), "options": opts, "source": "test", "freshness": {},
                 "asof": "test"}
@@ -127,7 +130,8 @@ ck("XSP: spxMap even without its own book", r.get("spxMap", {}).get("callWall") 
 
 # ---- zero_dte_exposure names today's expiry "today" (caught live 2026-12-08)
 TODAY = T._today_et().isoformat()
-stub(sym_chain=chain("SPY", 728.0, 735, 725), quotes=same, z={**SPX_Z, "expiration": "today"})
+stub(sym_chain=chain("SPY", 728.0, 735, 725), quotes=same, z={**SPX_Z, "expiration": "today"},
+     expiries=[TODAY])
 r = run(symbol="SPY", expiration=TODAY)
 ck("'today' reads as today's date", r["spxMap"]["spxExpiration"] == TODAY)
 ck("no false book-mismatch note", "spxMap is the SPX" not in r.get("note", ""))
